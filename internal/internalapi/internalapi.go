@@ -33,6 +33,10 @@ const (
 	InternalMetadataUpstreamHostKey = "upstream_host"
 	// InternalMetadataRouteNameKey is the key used to store the route name.
 	InternalMetadataRouteNameKey = "aigw_route_name"
+	// InternalMetadataMirrorKey marks a cluster as a shadow/mirror leg of a
+	// primary request. Set on mirror clusters so the extproc cost emitter can
+	// skip LLMRequestCost emission for shadow traffic and avoid double-billing.
+	InternalMetadataMirrorKey = "mirror"
 	// InternalMetadataMergedBackendKey is the key used to store, on an Envoy Gateway MergeBackends
 	// cluster, the "namespace/name/port" of the Envoy Gateway Backend the cluster was merged from. A merged
 	// cluster is shared by every route that uses the Backend, so it cannot carry a route-scoped backend
@@ -286,6 +290,15 @@ func LookupMergedBackendName(encoded, mergedBackend string) (string, bool) {
 // route rule in a specific AIGatewayRoute.
 func PerRouteRuleRefBackendName(namespace, name, routeName string, routeRuleIndex, refIndex int) string {
 	return fmt.Sprintf("%s/%s/route/%s/rule/%d/ref/%d", namespace, name, routeName, routeRuleIndex, refIndex)
+}
+
+// PerRouteRuleMirrorBackendName generates a unique backend name for a mirror reference
+// within a per-route rule. Envoy Gateway names mirror clusters
+// "httproute/<ns>/<name>/rule/<ruleIdx>-mirror-<mirrorIdx>", so the corresponding
+// filterapi.Backend must be keyed off the same indices to let extproc resolve the
+// shadow backend's overrides at runtime.
+func PerRouteRuleMirrorBackendName(namespace, name, routeName string, routeRuleIndex, mirrorIndex int) string {
+	return fmt.Sprintf("%s/%s/route/%s/rule/%d/mirror/%d", namespace, name, routeName, routeRuleIndex, mirrorIndex)
 }
 
 // AIServiceBackendName extracts the "namespace/name" of the AIServiceBackend from a name

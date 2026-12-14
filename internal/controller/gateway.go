@@ -459,6 +459,16 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 		spec := aiGatewayRoute.Spec
 		routeBackendNamesSet := map[string]struct{}{}
 		routeBackendNames := []string{}
+		// addBackend appends a built backend to the shared filter config and records its
+		// name once per route for downstream LLM-request-cost wiring. Shared by the
+		// primary backendRef and mirror loops.
+		addBackend := func(b filterapi.Backend) {
+			ec.Backends = append(ec.Backends, b)
+			if _, exists := routeBackendNamesSet[b.Name]; !exists {
+				routeBackendNamesSet[b.Name] = struct{}{}
+				routeBackendNames = append(routeBackendNames, b.Name)
+			}
+		}
 		injectedQuotaCosts := make(map[string]struct{})
 		for ruleIndex := range spec.Rules {
 			rule := &spec.Rules[ruleIndex]
@@ -507,7 +517,6 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 				b.Name = internalapi.PerRouteRuleRefBackendName(aiGatewayRoute.Namespace, backendRef.Name, aiGatewayRoute.Name, ruleIndex, backendRefIndex)
 				b.ModelNameOverride = backendRef.ModelNameOverride
 
-				var bsp *aigv1b1.BackendSecurityPolicy
 				backendNamespace := backendRef.GetNamespace(aiGatewayRoute.Namespace)
 				if !backendRef.IsInferencePool() {
 					b.AIServiceBackendName = NamespacedNameKey(backendNamespace, backendRef.Name)
@@ -538,6 +547,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 						Version: "v1", Prefix: "v1",
 					}
 
+					var bsp *aigv1b1.BackendSecurityPolicy
 					bsp, err = c.getBSPForInferencePool(ctx, backendNamespace, backendRef.Name)
 					if err != nil {
 						if isCtxErr(err) {
@@ -548,58 +558,71 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 							"namespace", backendNamespace)
 						continue
 					}
-				} else {
-					var backendObj *aigv1b1.AIServiceBackend
-					backendObj, bsp, err = c.backendWithMaybeBSP(ctx, backendNamespace, backendRef.Name)
-					if err != nil {
-						if isCtxErr(err) {
-							return false, fmt.Errorf("reconcile interrupted while reading backend %s: %w", backendRef.Name, err)
+					if bsp != nil {
+						b.Auth, err = c.bspToFilterAPIBackendAuth(ctx, bsp)
+						if err != nil {
+							if isCtxErr(err) {
+								return false, fmt.Errorf("reconcile interrupted while reading auth for backend security policy %s: %w", bsp.Name, err)
+							}
+							c.logger.Error(err, "failed to get backend auth from backend security policy. Skipping this backend.",
+								"backend_name", backendRef.Name, "backend_security_policy", bsp.Name,
+								"aigatewayroute", aiGatewayRoute.Name, "namespace", aiGatewayRoute.Namespace)
+							continue
 						}
-						c.logger.Error(err, "failed to get backend or backend security policy. Skipping this backend.",
-							"backend_name", backendRef.Name, "aigatewayroute", aiGatewayRoute.Name,
+						stripCredentialOverrideInputHeaders(&b)
+					}
+				} else if err = c.populateAIServiceBackendFields(ctx, &b, backendNamespace, backendRef); err != nil {
+					if isCtxErr(err) {
+						return false, fmt.Errorf("reconcile interrupted while reading backend %s: %w", backendRef.Name, err)
+					}
+					c.logger.Error(err, "failed to build backend. Skipping this backend.",
+						"backend_name", backendRef.Name, "aigatewayroute", aiGatewayRoute.Name,
+						"namespace", backendNamespace)
+					continue
+				}
+
+				addBackend(b)
+			}
+			// Emit a filterapi.Backend entry for each mirror destination so that
+			// extproc, running on the upstream HTTP filter chain of the mirror
+			// cluster, can resolve the shadow backend's ModelNameOverride and
+			// header/body mutations by cluster-metadata backend name lookup.
+			for mirrorIndex := range rule.Mirrors {
+				mirror := &rule.Mirrors[mirrorIndex]
+				mirrorBR := &mirror.BackendRef
+				if mirrorBR.IsInferencePool() {
+					// Validated at the HTTPRoute translation step; defensive guard here.
+					c.logger.Info("skipping InferencePool mirror backend; not supported",
+						"backend_name", mirrorBR.Name, "aigatewayroute", aiGatewayRoute.Name)
+					continue
+				}
+				backendNamespace := mirrorBR.GetNamespace(aiGatewayRoute.Namespace)
+				if mirrorBR.IsCrossNamespace(aiGatewayRoute.Namespace) {
+					if rgErr := c.referenceGrantValidator.validateAIServiceBackendReference(
+						ctx, aiGatewayRoute.Namespace, backendNamespace, mirrorBR.Name,
+					); rgErr != nil {
+						c.logger.Error(rgErr, "cross-namespace mirror backendRef rejected: no valid ReferenceGrant. Skipping this mirror.",
+							"backend_name", mirrorBR.Name, "aigatewayroute", aiGatewayRoute.Name,
 							"namespace", backendNamespace)
 						continue
 					}
-
-					// Extract HeaderMutation from both route and backend levels
-					routeHeaderMutation := backendRef.HeaderMutation
-					backendHeaderMutation := backendObj.Spec.HeaderMutation
-
-					// Merge with route-level taking precedence over backend-level
-					mergedHeaderMutation := mergeHeaderMutations(routeHeaderMutation, backendHeaderMutation)
-
-					// Convert to FilterAPI format
-					b.HeaderMutation = headerMutationToFilterAPI(mergedHeaderMutation)
-
-					routeBodyMutation := backendRef.BodyMutation
-					backendBodyMutation := backendObj.Spec.BodyMutation
-					// Merge with route-level taking precedence over backend-level
-					mergedBodyMutation := mergeBodyMutations(routeBodyMutation, backendBodyMutation)
-					b.BodyMutation = bodyMutationToFilterAPI(mergedBodyMutation)
-
-					b.Schema = schemaToFilterAPI(backendObj.Spec.APISchema)
-					b.HeaderValueFilters = headerValueFiltersToFilterAPI(backendObj.Spec.HeaderValueFilters)
 				}
-
-				if bsp != nil {
-					b.Auth, err = c.bspToFilterAPIBackendAuth(ctx, bsp)
-					if err != nil {
-						if isCtxErr(err) {
-							return false, fmt.Errorf("reconcile interrupted while reading auth for backend security policy %s: %w", bsp.Name, err)
-						}
-						c.logger.Error(err, "failed to get backend auth from backend security policy. Skipping this backend.",
-							"backend_name", backendRef.Name, "backend_security_policy", bsp.Name,
-							"aigatewayroute", aiGatewayRoute.Name, "namespace", aiGatewayRoute.Namespace)
-						continue
+				b := filterapi.Backend{
+					Name:                 internalapi.PerRouteRuleMirrorBackendName(aiGatewayRoute.Namespace, mirrorBR.Name, aiGatewayRoute.Name, ruleIndex, mirrorIndex),
+					AIServiceBackendName: NamespacedNameKey(backendNamespace, mirrorBR.Name),
+					ModelNameOverride:    mirrorBR.ModelNameOverride,
+					IsMirror:             true,
+				}
+				if err = c.populateAIServiceBackendFields(ctx, &b, backendNamespace, mirrorBR); err != nil {
+					if isCtxErr(err) {
+						return false, fmt.Errorf("reconcile interrupted while reading mirror backend %s: %w", mirrorBR.Name, err)
 					}
-					stripCredentialOverrideInputHeaders(&b)
+					c.logger.Error(err, "failed to build mirror backend. Skipping this mirror.",
+						"backend_name", mirrorBR.Name, "aigatewayroute", aiGatewayRoute.Name,
+						"namespace", backendNamespace)
+					continue
 				}
-
-				ec.Backends = append(ec.Backends, b)
-				if _, exists := routeBackendNamesSet[b.Name]; !exists {
-					routeBackendNamesSet[b.Name] = struct{}{}
-					routeBackendNames = append(routeBackendNames, b.Name)
-				}
+				addBackend(b)
 			}
 		}
 		if len(routeBackendNames) > 0 {
@@ -654,6 +677,34 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 		return false, err
 	}
 	return hasEffectiveRoute, nil
+}
+
+// populateAIServiceBackendFields resolves an AIServiceBackend and its optional
+// BackendSecurityPolicy, populating schema, merged route+backend header/body
+// mutations, header value filters, and auth on b. Shared by primary backendRefs
+// and mirror destinations.
+func (c *GatewayController) populateAIServiceBackendFields(
+	ctx context.Context,
+	b *filterapi.Backend,
+	backendNamespace string,
+	backendRef *aigv1b1.AIGatewayRouteRuleBackendRef,
+) error {
+	backendObj, bsp, err := c.backendWithMaybeBSP(ctx, backendNamespace, backendRef.Name)
+	if err != nil {
+		return fmt.Errorf("failed to get backend or backend security policy: %w", err)
+	}
+	b.HeaderMutation = headerMutationToFilterAPI(mergeHeaderMutations(backendRef.HeaderMutation, backendObj.Spec.HeaderMutation))
+	b.BodyMutation = bodyMutationToFilterAPI(mergeBodyMutations(backendRef.BodyMutation, backendObj.Spec.BodyMutation))
+	b.Schema = schemaToFilterAPI(backendObj.Spec.APISchema)
+	b.HeaderValueFilters = headerValueFiltersToFilterAPI(backendObj.Spec.HeaderValueFilters)
+	if bsp != nil {
+		b.Auth, err = c.bspToFilterAPIBackendAuth(ctx, bsp)
+		if err != nil {
+			return fmt.Errorf("failed to get backend auth from backend security policy %s: %w", bsp.Name, err)
+		}
+		stripCredentialOverrideInputHeaders(b)
+	}
+	return nil
 }
 
 // reconcileFilterConfigSecretForMCPGateway updates the filter config secret for the external processor.

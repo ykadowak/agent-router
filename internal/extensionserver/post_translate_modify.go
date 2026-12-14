@@ -46,6 +46,7 @@ const (
 	// aiGatewayHeaderMutationName is matched by the filter strip in maybeModifyCluster.
 	aiGatewayHeaderMutationName = "envoy.filters.http.header_mutation"
 	noBackendRefIndex           = -1
+	noMirrorIndex               = -1
 
 	// Metadata Envoy Gateway stamps on the resources it builds, naming the objects each came from.
 	envoyGatewayMetadataNamespace    = "envoy-gateway"
@@ -57,14 +58,38 @@ type aiGatewayClusterName struct {
 	routeName       string
 	ruleIndex       int
 	backendRefIndex int
+	mirrorIndex     int
 }
 
 // parseAIGatewayClusterName parses the cluster names generated for AIGatewayRoute rules.
-// Envoy Gateway uses a route-level cluster name unless it creates a cluster for each backend.
+// Envoy Gateway uses a route-level cluster name unless it creates a cluster for each backend,
+// and names mirror clusters "httproute/<ns>/<name>/rule/<ruleIdx>-mirror-<mirrorIdx>" with
+// 1-based mirror indices (converted here to 0-based for slice access).
 func parseAIGatewayClusterName(name string) (aiGatewayClusterName, error) {
 	parts := strings.Split(name, "/")
 	if (len(parts) != 5 && len(parts) != 7) || parts[0] != "httproute" || parts[3] != "rule" {
 		return aiGatewayClusterName{}, fmt.Errorf("invalid AIGatewayRoute cluster name %q", name)
+	}
+
+	if idx := strings.Index(parts[4], "-mirror-"); idx >= 0 {
+		if len(parts) != 5 {
+			return aiGatewayClusterName{}, fmt.Errorf("invalid AIGatewayRoute mirror cluster name %q", name)
+		}
+		ruleIndex, err := strconv.Atoi(parts[4][:idx])
+		if err != nil || ruleIndex < 0 {
+			return aiGatewayClusterName{}, fmt.Errorf("invalid HTTPRoute mirror rule index %q", parts[4])
+		}
+		mirrorIndex, err := strconv.Atoi(parts[4][idx+len("-mirror-"):])
+		if err != nil || mirrorIndex < 1 {
+			return aiGatewayClusterName{}, fmt.Errorf("invalid HTTPRoute mirror index %q", parts[4])
+		}
+		return aiGatewayClusterName{
+			namespace:       parts[1],
+			routeName:       parts[2],
+			ruleIndex:       ruleIndex,
+			backendRefIndex: noBackendRefIndex,
+			mirrorIndex:     mirrorIndex - 1,
+		}, nil
 	}
 
 	ruleIndex, err := strconv.Atoi(parts[4])
@@ -77,6 +102,7 @@ func parseAIGatewayClusterName(name string) (aiGatewayClusterName, error) {
 		routeName:       parts[2],
 		ruleIndex:       ruleIndex,
 		backendRefIndex: noBackendRefIndex,
+		mirrorIndex:     noMirrorIndex,
 	}
 	if len(parts) == 5 {
 		return clusterName, nil
@@ -548,6 +574,12 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 		return nil
 	}
 	httpRouteRule := &aigwRoute.Spec.Rules[httpRouteRuleIndex]
+	if clusterName.mirrorIndex != noMirrorIndex && clusterName.mirrorIndex >= len(httpRouteRule.Mirrors) {
+		s.log.Info("HTTPRoute mirror index out of range",
+			"cluster_name", cluster.Name, "mirror_index", clusterName.mirrorIndex,
+			"mirrors_len", len(httpRouteRule.Mirrors))
+		return nil
+	}
 	if clusterName.backendRefIndex != noBackendRefIndex && clusterName.backendRefIndex >= len(httpRouteRule.BackendRefs) {
 		s.log.Info("HTTPRoute backend index out of range",
 			"cluster_name", cluster.Name, "backend_index", clusterName.backendRefIndex)
@@ -559,6 +591,31 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	pools := getInferencePoolsByMetadata(cluster.Metadata)
 	if len(pools) == 0 {
 		switch {
+		case clusterName.mirrorIndex != noMirrorIndex:
+			mirror := &httpRouteRule.Mirrors[clusterName.mirrorIndex]
+			mirrorBackendName := internalapi.PerRouteRuleMirrorBackendName(
+				aigwRoute.Namespace, mirror.BackendRef.Name, aigwRoute.Name,
+				httpRouteRuleIndex, clusterName.mirrorIndex,
+			)
+			// Mirror clusters are always single-destination (one BackendRef per mirror entry).
+			// Set cluster-level metadata unconditionally so extproc resolves the shadow
+			// backend's overrides via XDSClusterMetadataBackendNamePath even when
+			// LoadAssignment is nil (EDS) and endpoint-level metadata as well when present.
+			clusterMeta := ensureClusterInternalMetadata(cluster)
+			clusterMeta.Fields[internalapi.InternalMetadataBackendNameKey] = structpb.NewStringValue(mirrorBackendName)
+			// Mark this cluster as a mirror leg so the cost emitter in extproc can
+			// skip LLMRequestCost emission and avoid double-billing.
+			clusterMeta.Fields[internalapi.InternalMetadataMirrorKey] = structpb.NewBoolValue(true)
+			if cluster.LoadAssignment != nil {
+				for _, endpoints := range cluster.LoadAssignment.Endpoints {
+					for _, endpoint := range endpoints.LbEndpoints {
+						epMeta := ensureEndpointAIGatewayMetadata(endpoint)
+						epMeta.Fields[internalapi.InternalMetadataBackendNameKey] = structpb.NewStringValue(mirrorBackendName)
+						epMeta.Fields[internalapi.InternalMetadataMirrorKey] = structpb.NewBoolValue(true)
+						stampUpstreamHostMetadata(endpoint)
+					}
+				}
+			}
 		case cluster.LoadAssignment == nil:
 			// LoadAssignment is nil when the cluster's endpoints are EDS-managed: delivered out of band
 			// (e.g. standalone mode), not inlined at translate time. There is no LbEndpoint here, so we
@@ -1030,10 +1087,9 @@ func ensureRouteInternalMetadata(route *routev3.Route) *structpb.Struct {
 	return m
 }
 
-// setClusterMetadataBackendName sets the backend name on cluster-level metadata.
-// This is used when endpoint-level metadata is unavailable (e.g. LoadAssignment is nil)
-// or for AIGatewayRoute InferencePool backends where cluster-level metadata is preferred.
-func setClusterMetadataBackendName(cluster *clusterv3.Cluster, namespace, name, routeName string, routeRuleIndex, refIndex int) {
+// ensureClusterInternalMetadata returns the AI Gateway internal metadata struct
+// on cluster, initializing any nil intermediate containers.
+func ensureClusterInternalMetadata(cluster *clusterv3.Cluster) *structpb.Struct {
 	if cluster.Metadata == nil {
 		cluster.Metadata = &corev3.Metadata{}
 	}
@@ -1041,14 +1097,21 @@ func setClusterMetadataBackendName(cluster *clusterv3.Cluster, namespace, name, 
 		cluster.Metadata.FilterMetadata = make(map[string]*structpb.Struct)
 	}
 	m, ok := cluster.Metadata.FilterMetadata[internalapi.InternalEndpointMetadataNamespace]
-	if !ok {
+	if !ok || m == nil {
 		m = &structpb.Struct{}
 		cluster.Metadata.FilterMetadata[internalapi.InternalEndpointMetadataNamespace] = m
 	}
 	if m.Fields == nil {
 		m.Fields = make(map[string]*structpb.Value)
 	}
-	m.Fields[internalapi.InternalMetadataBackendNameKey] = structpb.NewStringValue(
+	return m
+}
+
+// setClusterMetadataBackendName sets the backend name on cluster-level metadata.
+// This is used when endpoint-level metadata is unavailable (e.g. LoadAssignment is nil)
+// or for AIGatewayRoute InferencePool backends where cluster-level metadata is preferred.
+func setClusterMetadataBackendName(cluster *clusterv3.Cluster, namespace, name, routeName string, routeRuleIndex, refIndex int) {
+	ensureClusterInternalMetadata(cluster).Fields[internalapi.InternalMetadataBackendNameKey] = structpb.NewStringValue(
 		internalapi.PerRouteRuleRefBackendName(namespace, name, routeName, routeRuleIndex, refIndex),
 	)
 }
